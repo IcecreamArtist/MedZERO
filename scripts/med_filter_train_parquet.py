@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Filter a medical executor train.parquet by a numeric score column (subset rows)."""
+"""Filter a medical reasoner train.parquet by a numeric score column (subset rows)."""
 from __future__ import annotations
 
 import argparse

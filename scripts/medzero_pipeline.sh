@@ -7,18 +7,18 @@
 #
 # 额外能力：
 #   --preset              一键套用 README「Ablation Studies」中的常见组合
-#   --executor_tools      Reasoner 工具列表（默认 tavily_search,kg_search）
-#   --eval_tools          终评 eval_mcq 的 --tool_types（默认同 executor_tools）
-#   --executor_kg_mode    both | extra_only | base_only（检索用 KG 来源消融）
+#   --reasoner_tools      Reasoner 工具列表（默认 tavily_search,kg_search）
+#   --eval_tools          终评 eval_mcq 的 --tool_types（默认同 reasoner_tools）
+#   --reasoner_kg_mode    both | extra_only | base_only（检索用 KG 来源消融）
 #   --isolate_kg_to_experiment  按实验名隔离三元组目录（两类三元组**不要混用**）：
 #       - **Examiner training**：整次训练共写一个 tmp CSV（reward 门槛内才 append）：
-#         …/kg_generated/<EXPERIMENT>/curriculum_tmp/generated_triplets.csv
+#         …/kg_generated/<EXPERIMENT>/examiner_tmp/generated_triplets.csv
 #         These temporary triplets are not the Reasoner's extra KG.
 #       - **Data curation / generation**（已训好的 Examiner Agent 上出题等）：单独生成、写入
 #         …/kg_generated/<EXPERIMENT>/generated_triplets.csv（由 upload 等脚本在
 #         `KG_DATA_CURATION_EXTRA_TRIPLETS_CSV` 指向的路径追加；见 question_evaluate/upload_med.py）。
 #       - **Reasoner training**：`KG_EXTRA` / `EXEC_KG_EXTRA` **仅**指向上述 data-curation 稳定 CSV + 原始 KG_CSV_PATH。
-#   --curriculum_append_triplets 0|1  Whether the Examiner appends triplets (default 1)
+#   --examiner_append_triplets 0|1  Whether the Examiner appends triplets (default 1)
 #   --list_presets        打印预设说明后退出（无需 --experiment_name）
 #
 # kg_search（verl_tool）：训练和评测子进程由 Reasoner 训练脚本与 eval 脚本 export
@@ -41,9 +41,9 @@ if [[ -f "${_PIPELINE_SCRIPTS_DIR}/include_medzero_paths.sh" ]]; then
 else
     export AGENT0_ARTIFACT_ROOT="${AGENT0_ARTIFACT_ROOT:-${AGENT0_ROOT}/artifacts}"
     export STORAGE_PATH="${STORAGE_PATH:-${AGENT0_ARTIFACT_ROOT}/data}"
-    export AGENT0_CURRICULUM_MODELS_DIR="${AGENT0_CURRICULUM_MODELS_DIR:-${AGENT0_ARTIFACT_ROOT}/curriculum/models}"
-    export AGENT0_EXECUTOR_CKPT_BASE="${AGENT0_EXECUTOR_CKPT_BASE:-${AGENT0_ARTIFACT_ROOT}/executor}"
-    export EXECUTOR_CHECKPOINT_ROOT="${EXECUTOR_CHECKPOINT_ROOT:-${AGENT0_EXECUTOR_CKPT_BASE}}"
+    export AGENT0_EXAMINER_MODELS_DIR="${AGENT0_EXAMINER_MODELS_DIR:-${AGENT0_ARTIFACT_ROOT}/examiner/models}"
+    export AGENT0_REASONER_CKPT_BASE="${AGENT0_REASONER_CKPT_BASE:-${AGENT0_ARTIFACT_ROOT}/reasoner}"
+    export REASONER_CHECKPOINT_ROOT="${REASONER_CHECKPOINT_ROOT:-${AGENT0_REASONER_CKPT_BASE}}"
     export AGENT0_HF_CACHE_ROOT="${AGENT0_HF_CACHE_ROOT:-${AGENT0_ARTIFACT_ROOT}/huggingface}"
 fi
 unset _PIPELINE_SCRIPTS_DIR
@@ -94,24 +94,24 @@ trap pipeline_cleanup_ray EXIT INT TERM
 # 配置参数解析
 ###############################################################################
 
-BASE_EXECUTOR_MODEL=""
-BASE_CURRICULUM_MODEL=""
+BASE_REASONER_MODEL=""
+BASE_EXAMINER_MODEL=""
 EXPERIMENT_NAME=""
 NUM_ITERATIONS=3
 NUM_SAMPLES_PER_ITER=1000
 SEED="${MEDZERO_SEED:-1}"
 NUM_OPTIONS="${MED_NUM_OPTIONS:-10}"
 RESUME_FROM_ITER=0
-RESUME_STAGE="curriculum"
+RESUME_STAGE="examiner"
 ONLY_STAGE="all"
 SKIP_EVALUATION=false
 STORAGE_PATH="${STORAGE_PATH:-${AGENT0_ARTIFACT_ROOT:-${AGENT0_ROOT}/artifacts}/data}"
 KG_CSV_PATH="${KG_CSV_PATH:-${AGENT0_ROOT}/storage/kg/kg.csv}"
 KG_PATH="${KG_PATH:-${AGENT0_ROOT}/storage/kg_generated/generated_triplets.csv}"
-CURRICULUM_TOTAL_EPOCHS=""
-EXECUTOR_TOTAL_EPOCHS=""
-CURRICULUM_CONDA_ENV="${CURRICULUM_CONDA_ENV:-medzero-curriculum}"
-EXECUTOR_CONDA_ENV="${EXECUTOR_CONDA_ENV:-medzero-executor}"
+EXAMINER_TOTAL_EPOCHS=""
+REASONER_TOTAL_EPOCHS=""
+EXAMINER_CONDA_ENV="${EXAMINER_CONDA_ENV:-medzero-examiner}"
+REASONER_CONDA_ENV="${REASONER_CONDA_ENV:-medzero-reasoner}"
 # ↓↓↓ 新增：GPU ID 配置，默认使用 0,1
 GPU_IDS="0,1"
 # med-kg 奖励 vLLM 使用的 GPU；留空则与 GPU_IDS 相同（8B 时常与训练抢显存，建议单独指定两张卡）
@@ -121,29 +121,29 @@ VLLM_BASE_PORT=5000
 
 # --- Ablation switches ---
 ABLATION_PRESET=""
-EXECUTOR_TOOL_TYPES=""
+REASONER_TOOL_TYPES=""
 EVAL_TOOL_TYPES=""
-MED_CURRICULUM_APPEND_TRIPLETS="1"
+MED_EXAMINER_APPEND_TRIPLETS="1"
 MED_TRIPLET_ADMISSION_MODE="${MED_TRIPLET_ADMISSION_MODE:-frontier}"
 MED_TRIPLET_RANDOM_SEED="${MED_TRIPLET_RANDOM_SEED:-0}"
-EXECUTOR_KG_MODE="both"
+REASONER_KG_MODE="both"
 ISOLATE_KG_TO_EXPERIMENT=false
 LIST_PRESETS_ONLY=false
-EXPLICIT_EXECUTOR_TOOLS=0
+EXPLICIT_REASONER_TOOLS=0
 EXPLICIT_EVAL_TOOLS=0
-EXPLICIT_EXECUTOR_KG_MODE=0
-EXPLICIT_CURRICULUM_APPEND=0
+EXPLICIT_REASONER_KG_MODE=0
+EXPLICIT_EXAMINER_APPEND=0
 EXPLICIT_TRIPLET_ADMISSION=0
 EXPLICIT_ISOLATE_KG=0
 
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --base_reasoner_model|--base_executor_model)
-            BASE_EXECUTOR_MODEL="$2"
+        --base_reasoner_model)
+            BASE_REASONER_MODEL="$2"
             shift 2
             ;;
-        --base_examiner_model|--base_curriculum_model)
-            BASE_CURRICULUM_MODEL="$2"
+        --base_examiner_model)
+            BASE_EXAMINER_MODEL="$2"
             shift 2
             ;;
         --experiment_name)
@@ -194,20 +194,20 @@ while [[ $# -gt 0 ]]; do
             KG_CSV_PATH="$2"
             shift 2
             ;;
-        --curriculum_total_epochs)
-            CURRICULUM_TOTAL_EPOCHS="$2"
+        --examiner_total_epochs)
+            EXAMINER_TOTAL_EPOCHS="$2"
             shift 2
             ;;
-        --executor_total_epochs)
-            EXECUTOR_TOTAL_EPOCHS="$2"
+        --reasoner_total_epochs)
+            REASONER_TOTAL_EPOCHS="$2"
             shift 2
             ;;
-        --curriculum_conda_env)
-            CURRICULUM_CONDA_ENV="$2"
+        --examiner_conda_env)
+            EXAMINER_CONDA_ENV="$2"
             shift 2
             ;;
-        --executor_conda_env)
-            EXECUTOR_CONDA_ENV="$2"
+        --reasoner_conda_env)
+            REASONER_CONDA_ENV="$2"
             shift 2
             ;;
         # ↓↓↓ 新增：--gpus 参数解析
@@ -227,9 +227,9 @@ while [[ $# -gt 0 ]]; do
             ABLATION_PRESET="$2"
             shift 2
             ;;
-        --executor_tools)
-            EXECUTOR_TOOL_TYPES="$2"
-            EXPLICIT_EXECUTOR_TOOLS=1
+        --reasoner_tools)
+            REASONER_TOOL_TYPES="$2"
+            EXPLICIT_REASONER_TOOLS=1
             shift 2
             ;;
         --eval_tools)
@@ -237,9 +237,9 @@ while [[ $# -gt 0 ]]; do
             EXPLICIT_EVAL_TOOLS=1
             shift 2
             ;;
-        --executor_kg_mode)
-            EXECUTOR_KG_MODE="$2"
-            EXPLICIT_EXECUTOR_KG_MODE=1
+        --reasoner_kg_mode)
+            REASONER_KG_MODE="$2"
+            EXPLICIT_REASONER_KG_MODE=1
             shift 2
             ;;
         --isolate_kg_to_experiment)
@@ -247,14 +247,14 @@ while [[ $# -gt 0 ]]; do
             EXPLICIT_ISOLATE_KG=1
             shift
             ;;
-        --curriculum_append_triplets)
-            MED_CURRICULUM_APPEND_TRIPLETS="$2"
-            EXPLICIT_CURRICULUM_APPEND=1
+        --examiner_append_triplets)
+            MED_EXAMINER_APPEND_TRIPLETS="$2"
+            EXPLICIT_EXAMINER_APPEND=1
             shift 2
             ;;
-        --no_curriculum_kg_append)
-            MED_CURRICULUM_APPEND_TRIPLETS=0
-            EXPLICIT_CURRICULUM_APPEND=1
+        --no_examiner_kg_append)
+            MED_EXAMINER_APPEND_TRIPLETS=0
+            EXPLICIT_EXAMINER_APPEND=1
             shift
             ;;
         --triplet_admission_mode)
@@ -294,10 +294,10 @@ MedZERO presets (explicit flags override the preset):
   exec_kg_web | 4
       Reasoner tools are tavily_search,kg_search (Web + KG).
 
-  no_curriculum_kg_append | 5
+  no_examiner_kg_append | 5
       Examiner does not append triplets (No persistence on the Examiner side).
 
-  executor_extra_kg_only | 6
+  reasoner_extra_kg_only | 6
       Reasoner retrieval uses only accumulated triplets (extra_only) and isolates them per experiment.
 
   no_persistence | 7
@@ -322,22 +322,22 @@ apply_ablation_preset() {
         full|0|medzero|medagent0|medagent0_full) ;;
         2|med_baseline|medical_baseline) ;;
         3|exec_kg_only)
-            [[ "${EXPLICIT_EXECUTOR_TOOLS}" -eq 0 ]] && EXECUTOR_TOOL_TYPES="kg_search"
+            [[ "${EXPLICIT_REASONER_TOOLS}" -eq 0 ]] && REASONER_TOOL_TYPES="kg_search"
             [[ "${EXPLICIT_EVAL_TOOLS}" -eq 0 ]] && EVAL_TOOL_TYPES="kg_search"
             ;;
         4|exec_kg_web)
-            [[ "${EXPLICIT_EXECUTOR_TOOLS}" -eq 0 ]] && EXECUTOR_TOOL_TYPES="tavily_search,kg_search"
+            [[ "${EXPLICIT_REASONER_TOOLS}" -eq 0 ]] && REASONER_TOOL_TYPES="tavily_search,kg_search"
             [[ "${EXPLICIT_EVAL_TOOLS}" -eq 0 ]] && EVAL_TOOL_TYPES="tavily_search,kg_search"
             ;;
-        5|no_curriculum_kg_append|no_kg_append)
-            [[ "${EXPLICIT_CURRICULUM_APPEND}" -eq 0 ]] && MED_CURRICULUM_APPEND_TRIPLETS=0
+        5|no_examiner_kg_append|no_kg_append)
+            [[ "${EXPLICIT_EXAMINER_APPEND}" -eq 0 ]] && MED_EXAMINER_APPEND_TRIPLETS=0
             ;;
-        6|executor_extra_kg_only|extra_kg_only)
-            [[ "${EXPLICIT_EXECUTOR_KG_MODE}" -eq 0 ]] && EXECUTOR_KG_MODE="extra_only"
+        6|reasoner_extra_kg_only|extra_kg_only)
+            [[ "${EXPLICIT_REASONER_KG_MODE}" -eq 0 ]] && REASONER_KG_MODE="extra_only"
             [[ "${EXPLICIT_ISOLATE_KG}" -eq 0 ]] && ISOLATE_KG_TO_EXPERIMENT=true
             ;;
         7|no_persistence)
-            [[ "${EXPLICIT_CURRICULUM_APPEND}" -eq 0 ]] && MED_CURRICULUM_APPEND_TRIPLETS=0
+            [[ "${EXPLICIT_EXAMINER_APPEND}" -eq 0 ]] && MED_EXAMINER_APPEND_TRIPLETS=0
             [[ "${EXPLICIT_TRIPLET_ADMISSION}" -eq 0 ]] && MED_TRIPLET_ADMISSION_MODE="none"
             ;;
         8|all_persist)
@@ -356,16 +356,16 @@ apply_ablation_preset() {
 apply_ablation_preset
 
 case "${RESUME_STAGE}" in
-    examiner) RESUME_STAGE="curriculum" ;;
-    reasoner) RESUME_STAGE="executor" ;;
+    curriculum) RESUME_STAGE="examiner" ;;
+    executor) RESUME_STAGE="reasoner" ;;
 esac
 case "${ONLY_STAGE}" in
-    examiner) ONLY_STAGE="curriculum" ;;
-    reasoner) ONLY_STAGE="executor" ;;
+    curriculum) ONLY_STAGE="examiner" ;;
+    executor) ONLY_STAGE="reasoner" ;;
 esac
 
-BASE_EXECUTOR_MODEL="${BASE_EXECUTOR_MODEL:-Qwen/Qwen3-8B-Base}"
-BASE_CURRICULUM_MODEL="${BASE_CURRICULUM_MODEL:-Qwen/Qwen3-8B-Base}"
+BASE_REASONER_MODEL="${BASE_REASONER_MODEL:-Qwen/Qwen3-8B-Base}"
+BASE_EXAMINER_MODEL="${BASE_EXAMINER_MODEL:-Qwen/Qwen3-8B-Base}"
 
 if [[ -z "$EXPERIMENT_NAME" ]]; then
     echo "Error: Missing required arguments"
@@ -374,7 +374,7 @@ if [[ -z "$EXPERIMENT_NAME" ]]; then
     echo ""
     echo "Required:"
     echo "  --experiment_name:       Experiment base name (e.g., medzero_run)"
-    echo "                           Derives internal run names {name}_curriculum (Examiner) and {name}_executor (Reasoner)"
+    echo "                           Derives internal run names {name}_examiner (Examiner) and {name}_reasoner (Reasoner)"
     echo ""
     echo "Optional models (default: Qwen/Qwen3-8B-Base):"
     echo "  --base_examiner_model, --base_reasoner_model"
@@ -388,42 +388,42 @@ if [[ -z "$EXPERIMENT_NAME" ]]; then
     echo "  --seed:                  Training/data seed propagated to the Examiner and the Reasoner (default: 1)"
     echo "  --num_options:           Examiner option-set size, 2-10 (default: 10)"
     echo "  --resume_from_iter:      Resume from iteration N (default: 0)"
-    echo "  --resume_stage:          Resume stage: examiner|data|reasoner (default: examiner). Internal aliases: curriculum, executor"
+    echo "  --resume_stage:          Resume stage: examiner|data|reasoner (default: examiner). Internal aliases: examiner, reasoner"
     echo "  --only_stage:            Run one stage: all|examiner|data|reasoner (default: all)"
     echo "  --skip_evaluation:       Skip final evaluation (default: false)"
     echo "  --storage_path:          Storage path (default: <repo>/artifacts/data)"
     echo "  --kg_csv_path:           Path to immutable base medical KG CSV"
     echo "  --kg_path:               Path to accumulated triplet CSV"
-    echo "  --curriculum_total_epochs: Override Examiner training total_epochs"
-    echo "  --executor_total_epochs:   Override Reasoner training total_epochs"
-    echo "  --curriculum_conda_env:    Conda env name for Examiner steps (default: medzero-curriculum)"
-    echo "  --executor_conda_env:      Conda env name for Reasoner steps (default: medzero-executor)"
+    echo "  --examiner_total_epochs: Override Examiner training total_epochs"
+    echo "  --reasoner_total_epochs:   Override Reasoner training total_epochs"
+    echo "  --examiner_conda_env:    Conda env name for Examiner steps (default: medzero-examiner)"
+    echo "  --reasoner_conda_env:      Conda env name for Reasoner steps (default: medzero-reasoner)"
     echo ""
     echo "Persistence and tool switches (see README):"
-    echo "  --preset NAME              Shortcut: full|med_baseline|exec_kg_only|exec_kg_web|no_curriculum_kg_append|executor_extra_kg_only|no_persistence|all_persist|random_persist (aliases: 0–9)"
+    echo "  --preset NAME              Shortcut: full|med_baseline|exec_kg_only|exec_kg_web|no_examiner_kg_append|reasoner_extra_kg_only|no_persistence|all_persist|random_persist (aliases: 0–9)"
     echo "  --triplet_admission_mode:  Data-curation persistence: frontier (Frontier band) | all (Persist all) | none (No persistence) | random (Size-matched random). Default: frontier"
     echo "  --triplet_random_seed:     Seed for random size-matched persistence (default: 0)"
-    echo "  --executor_tools LIST      e.g. kg_search or tavily_search,kg_search (sets EXEC_TOOL_TYPES)"
-    echo "  --eval_tools LIST          Final eval tool_types (default: same as executor_tools)"
-    echo "  --executor_kg_mode MODE    both | extra_only | base_only"
-        echo "  --isolate_kg_to_experiment curriculum_tmp/ (RL triplets) vs data-curation generated_triplets.csv (executor extra only); no merge between them"
-    echo "  --curriculum_append_triplets 0|1   Whether the Examiner appends triplets to CSV"
-    echo "  --no_curriculum_kg_append          Same as --curriculum_append_triplets 0"
+    echo "  --reasoner_tools LIST      e.g. kg_search or tavily_search,kg_search (sets EXEC_TOOL_TYPES)"
+    echo "  --eval_tools LIST          Final eval tool_types (default: same as reasoner_tools)"
+    echo "  --reasoner_kg_mode MODE    both | extra_only | base_only"
+        echo "  --isolate_kg_to_experiment examiner_tmp/ (RL triplets) vs data-curation generated_triplets.csv (reasoner extra only); no merge between them"
+    echo "  --examiner_append_triplets 0|1   Whether the Examiner appends triplets to CSV"
+    echo "  --no_examiner_kg_append          Same as --examiner_append_triplets 0"
     echo "  --list_presets             Print preset table and exit"
     exit 1
 fi
 
-if [[ "${RESUME_STAGE}" != "curriculum" && "${RESUME_STAGE}" != "data" && "${RESUME_STAGE}" != "executor" ]]; then
-    log_error "Invalid --resume_stage '${RESUME_STAGE}'. Allowed: curriculum|data|executor"
+if [[ "${RESUME_STAGE}" != "examiner" && "${RESUME_STAGE}" != "data" && "${RESUME_STAGE}" != "reasoner" ]]; then
+    log_error "Invalid --resume_stage '${RESUME_STAGE}'. Allowed: examiner|data|reasoner"
     exit 1
 fi
-if [[ "${ONLY_STAGE}" != "all" && "${ONLY_STAGE}" != "curriculum" && "${ONLY_STAGE}" != "data" && "${ONLY_STAGE}" != "executor" ]]; then
-    log_error "Invalid --only_stage '${ONLY_STAGE}'. Allowed: all|curriculum|data|executor"
+if [[ "${ONLY_STAGE}" != "all" && "${ONLY_STAGE}" != "examiner" && "${ONLY_STAGE}" != "data" && "${ONLY_STAGE}" != "reasoner" ]]; then
+    log_error "Invalid --only_stage '${ONLY_STAGE}'. Allowed: all|examiner|data|reasoner"
     exit 1
 fi
 
-if [[ "${EXECUTOR_KG_MODE}" != "both" && "${EXECUTOR_KG_MODE}" != "extra_only" && "${EXECUTOR_KG_MODE}" != "base_only" ]]; then
-    log_error "Invalid --executor_kg_mode '${EXECUTOR_KG_MODE}'. Allowed: both|extra_only|base_only"
+if [[ "${REASONER_KG_MODE}" != "both" && "${REASONER_KG_MODE}" != "extra_only" && "${REASONER_KG_MODE}" != "base_only" ]]; then
+    log_error "Invalid --reasoner_kg_mode '${REASONER_KG_MODE}'. Allowed: both|extra_only|base_only"
     exit 1
 fi
 
@@ -440,8 +440,8 @@ VLLM_BASE_PORT="${VLLM_PORT_0}"
 
 MED_VLLM_GPUS="${VLLM_GPU_IDS:-$GPU_IDS}"
 
-# Running only curriculum/data doesn't have executor, so final evaluation should be skipped.
-if [[ "${ONLY_STAGE}" != "executor" && "${ONLY_STAGE}" != "all" ]]; then
+# Running only examiner/data doesn't have reasoner, so final evaluation should be skipped.
+if [[ "${ONLY_STAGE}" != "reasoner" && "${ONLY_STAGE}" != "all" ]]; then
     SKIP_EVALUATION=true
 fi
 
@@ -449,8 +449,8 @@ fi
 # 从 experiment_name 派生子实验名
 ###############################################################################
 
-CURRICULUM_EXPERIMENT_NAME="${EXPERIMENT_NAME}_curriculum"
-EXERCUTOR_EXPERIMENT_NAME="${EXPERIMENT_NAME}_executor"
+EXAMINER_EXPERIMENT_NAME="${EXPERIMENT_NAME}_examiner"
+REASONER_EXPERIMENT_NAME="${EXPERIMENT_NAME}_reasoner"
 
 ###############################################################################
 # 环境变量设置
@@ -466,7 +466,7 @@ fi
 export MED_NUM_OPTIONS="${NUM_OPTIONS}"
 export NCCL_CUMEM_ENABLE=0
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:False"
-export MED_CURRICULUM_APPEND_TRIPLETS
+export MED_EXAMINER_APPEND_TRIPLETS
 case "${MED_TRIPLET_ADMISSION_MODE}" in
     frontier|all|none|random) ;;
     *)
@@ -479,8 +479,8 @@ export MED_TRIPLET_RANDOM_SEED
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGENT0_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-CURRICULUM_ROOT="${AGENT0_ROOT}/curriculum_train"
-EXECUTOR_ROOT="${AGENT0_ROOT}/executor_train"
+EXAMINER_ROOT="${AGENT0_ROOT}/examiner_train"
+REASONER_ROOT="${AGENT0_ROOT}/reasoner_train"
 
 export MEDZERO_ROOT="${AGENT0_ROOT}"
 export HUGGINGFACENAME="${HUGGINGFACENAME:-}"
@@ -494,18 +494,18 @@ if [[ -f "${AGENT0_ROOT}/scripts/include_med_kg_faiss_env.sh" ]]; then
     source "${AGENT0_ROOT}/scripts/include_med_kg_faiss_env.sh"
 fi
 
-EXECUTOR_CHECKPOINT_ROOT="${EXECUTOR_CHECKPOINT_ROOT:-${AGENT0_EXECUTOR_CKPT_BASE:-${AGENT0_ARTIFACT_ROOT:-${AGENT0_ROOT}/artifacts}/executor}}"
-EXECUTOR_CHECKPOINT_DIR="${EXECUTOR_CHECKPOINT_ROOT}/${EXERCUTOR_EXPERIMENT_NAME}"
+REASONER_CHECKPOINT_ROOT="${REASONER_CHECKPOINT_ROOT:-${AGENT0_REASONER_CKPT_BASE:-${AGENT0_ARTIFACT_ROOT:-${AGENT0_ROOT}/artifacts}/reasoner}}"
+REASONER_CHECKPOINT_DIR="${REASONER_CHECKPOINT_ROOT}/${REASONER_EXPERIMENT_NAME}"
 
 mkdir -p \
   "$STORAGE_PATH/evaluation" \
-  "${AGENT0_CURRICULUM_MODELS_DIR:-${AGENT0_ARTIFACT_ROOT}/curriculum/models}" \
+  "${AGENT0_EXAMINER_MODELS_DIR:-${AGENT0_ARTIFACT_ROOT}/examiner/models}" \
   "$STORAGE_PATH/generated_question" \
   "$STORAGE_PATH/temp_results" \
-  "${AGENT0_EXECUTOR_CKPT_BASE:-${AGENT0_ARTIFACT_ROOT}/executor}" \
+  "${AGENT0_REASONER_CKPT_BASE:-${AGENT0_ARTIFACT_ROOT}/reasoner}" \
   "${AGENT0_HF_CACHE_ROOT:-${AGENT0_ARTIFACT_ROOT}/huggingface}"
 
-RUN_OUTPUT_DIR="${EXECUTOR_ROOT}/outputs/evaluation_tools/${EXPERIMENT_NAME}"
+RUN_OUTPUT_DIR="${REASONER_ROOT}/outputs/evaluation_tools/${EXPERIMENT_NAME}"
 
 # Auto log all stdout/stderr for each pipeline run.
 PIPELINE_TS="$(date +%Y%m%d_%H%M%S)"
@@ -522,20 +522,20 @@ fi
 
 NO_KG_SENTINEL="${AGENT0_ROOT}/storage/kg/__ablation_missing_kg__.csv"
 
-# 按实验隔离时：curriculum_tmp = 仅 curriculum RL；generated_triplets.csv = 仅 data curation 写入，供 executor KG_EXTRA。
-KG_CURRICULUM_TMP_DIR=""
+# 按实验隔离时：examiner_tmp = 仅 examiner RL；generated_triplets.csv = 仅 data curation 写入，供 reasoner KG_EXTRA。
+KG_EXAMINER_TMP_DIR=""
 KG_STABLE_EXTRA_CSV=""
 if [[ "${ISOLATE_KG_TO_EXPERIMENT}" == "true" ]]; then
     KG_GENERATED_EXPERIMENT_ROOT="${STORAGE_PATH}/kg_generated/${EXPERIMENT_NAME}"
-    KG_CURRICULUM_TMP_DIR="${KG_GENERATED_EXPERIMENT_ROOT}/curriculum_tmp"
+    KG_EXAMINER_TMP_DIR="${KG_GENERATED_EXPERIMENT_ROOT}/examiner_tmp"
     KG_STABLE_EXTRA_CSV="${KG_GENERATED_EXPERIMENT_ROOT}/generated_triplets.csv"
-    mkdir -p "${KG_CURRICULUM_TMP_DIR}" "${KG_GENERATED_EXPERIMENT_ROOT}"
+    mkdir -p "${KG_EXAMINER_TMP_DIR}" "${KG_GENERATED_EXPERIMENT_ROOT}"
     KG_PATH="${KG_STABLE_EXTRA_CSV}"
     log "isolate_kg_to_experiment: experiment_root=${KG_GENERATED_EXPERIMENT_ROOT}"
-    log "isolate_kg_to_experiment: curriculum-only tmp -> ${KG_CURRICULUM_TMP_DIR}/generated_triplets.csv (reward-gated)"
-    log "isolate_kg_to_experiment: data-curation / executor extra ONLY -> ${KG_PATH}"
+    log "isolate_kg_to_experiment: examiner-only tmp -> ${KG_EXAMINER_TMP_DIR}/generated_triplets.csv (reward-gated)"
+    log "isolate_kg_to_experiment: data-curation / reasoner extra ONLY -> ${KG_PATH}"
 else
-    log "Note: ISOLATE_KG_TO_EXPERIMENT=false — curriculum triplet CSV defaults to repo storage/kg_generated (shared across experiments unless KG_GENERATED_DIR is set manually)."
+    log "Note: ISOLATE_KG_TO_EXPERIMENT=false — examiner triplet CSV defaults to repo storage/kg_generated (shared across experiments unless KG_GENERATED_DIR is set manually)."
 fi
 
 export KG_EXTRA_CSV_PATH="$KG_PATH"
@@ -545,7 +545,7 @@ export EVAL_TOOL_TYPES="${EVAL_TOOL_TYPES:-kg_search}"
 
 EXEC_KG_CSV="${KG_CSV_PATH}"
 EXEC_KG_EXTRA="${KG_PATH}"
-case "${EXECUTOR_KG_MODE}" in
+case "${REASONER_KG_MODE}" in
     both) ;;
     extra_only)
         EXEC_KG_CSV="${NO_KG_SENTINEL}"
@@ -555,23 +555,23 @@ case "${EXECUTOR_KG_MODE}" in
         ;;
 esac
 
-if [[ -z "${EXECUTOR_TOOL_TYPES}" ]]; then
+if [[ -z "${REASONER_TOOL_TYPES}" ]]; then
     # Default historically included tavily_search; rebuttal runs source medzero_env.sh
     # with REBUTTAL_DISABLE_TAVILY=1 and force kg_search-only below.
-    EXECUTOR_TOOL_TYPES="tavily_search,kg_search"
+    REASONER_TOOL_TYPES="tavily_search,kg_search"
 fi
 if [[ -z "${EVAL_TOOL_TYPES}" ]]; then
-    EVAL_TOOL_TYPES="${EXECUTOR_TOOL_TYPES}"
+    EVAL_TOOL_TYPES="${REASONER_TOOL_TYPES}"
 fi
 
 # Hard override when Tavily quota is exhausted (see scripts/medzero_env.sh).
 if [[ "${REBUTTAL_DISABLE_TAVILY:-0}" == "1" ]]; then
-    EXECUTOR_TOOL_TYPES="kg_search"
+    REASONER_TOOL_TYPES="kg_search"
     EVAL_TOOL_TYPES="kg_search"
-    log "REBUTTAL_DISABLE_TAVILY=1: forcing EXECUTOR/EVAL tool types to kg_search only"
+    log "REBUTTAL_DISABLE_TAVILY=1: forcing REASONER/EVAL tool types to kg_search only"
 fi
 
-export EXEC_TOOL_TYPES="${EXECUTOR_TOOL_TYPES}"
+export EXEC_TOOL_TYPES="${REASONER_TOOL_TYPES}"
 export EVAL_TOOL_TYPES="${EVAL_TOOL_TYPES}"
 
 ###############################################################################
@@ -634,7 +634,7 @@ sys.exit(0)
 PY
 }
 
-resolve_curriculum_hf_ckpt_dir() {
+resolve_examiner_hf_ckpt_dir() {
     local iter_model_dir="$1"
     local prefer_previous="${2:-true}"
     [[ -d "${iter_model_dir}" ]] || return 1
@@ -685,7 +685,7 @@ resolve_curriculum_hf_ckpt_dir() {
     return 1
 }
 
-find_latest_valid_executor_ckpt() {
+find_latest_valid_reasoner_ckpt() {
     local run_dir="$1"
     [[ -d "${run_dir}" ]] || return 1
 
@@ -721,7 +721,7 @@ PY
     log "ensure_data_curation_triplets_csv_placeholder: ${KG_STABLE_EXTRA_CSV}"
 }
 
-wait_for_valid_executor_ckpt() {
+wait_for_valid_reasoner_ckpt() {
     local run_dir="$1"
     local timeout_s="${2:-600}"
     local interval_s="${3:-10}"
@@ -730,7 +730,7 @@ wait_for_valid_executor_ckpt() {
     start_ts="$(date +%s)"
 
     while true; do
-        latest_checkpoint="$(find_latest_valid_executor_ckpt "${run_dir}" || true)"
+        latest_checkpoint="$(find_latest_valid_reasoner_ckpt "${run_dir}" || true)"
         if [[ -n "${latest_checkpoint}" ]]; then
             echo "${latest_checkpoint}"
             return 0
@@ -741,7 +741,7 @@ wait_for_valid_executor_ckpt() {
             return 1
         fi
 
-        log "Waiting for a valid executor HF checkpoint to appear under ${run_dir} (sleep ${interval_s}s)..."
+        log "Waiting for a valid reasoner HF checkpoint to appear under ${run_dir} (sleep ${interval_s}s)..."
         sleep "${interval_s}"
     done
 }
@@ -789,7 +789,7 @@ run_with_conda() {
     fi
 
     # Pin PATH/python to the activated env. Parent scripts sometimes prepend another
-    # env's bin (e.g. medzero-executor), which breaks curriculum vLLM (missing flask).
+    # env's bin (e.g. medzero-reasoner), which breaks examiner vLLM (missing flask).
     if [[ -n "${env_path}" && -x "${env_path}/bin/python3" ]]; then
         export PATH="${env_path}/bin:${PATH}"
         export AGENT0_RESOLVED_PYTHON="${env_path}/bin/python3"
@@ -837,20 +837,20 @@ save_experiment_config() {
 
         echo "--- Experiment Identity ---"
         echo "EXPERIMENT_NAME              : ${EXPERIMENT_NAME}"
-        echo "CURRICULUM_EXPERIMENT_NAME   : ${CURRICULUM_EXPERIMENT_NAME}"
-        echo "EXERCUTOR_EXPERIMENT_NAME    : ${EXERCUTOR_EXPERIMENT_NAME}"
+        echo "EXAMINER_EXPERIMENT_NAME   : ${EXAMINER_EXPERIMENT_NAME}"
+        echo "REASONER_EXPERIMENT_NAME    : ${REASONER_EXPERIMENT_NAME}"
         echo ""
 
         echo "--- Models ---"
-        echo "BASE_EXECUTOR_MODEL          : ${BASE_EXECUTOR_MODEL}"
-        echo "BASE_CURRICULUM_MODEL        : ${BASE_CURRICULUM_MODEL}"
+        echo "BASE_REASONER_MODEL          : ${BASE_REASONER_MODEL}"
+        echo "BASE_EXAMINER_MODEL        : ${BASE_EXAMINER_MODEL}"
         echo ""
 
         echo "--- Training Config ---"
         echo "NUM_ITERATIONS               : ${NUM_ITERATIONS}"
         echo "NUM_SAMPLES_PER_ITER         : ${NUM_SAMPLES_PER_ITER}"
-        echo "CURRICULUM_TOTAL_EPOCHS      : ${CURRICULUM_TOTAL_EPOCHS:-<script default>}"
-        echo "EXECUTOR_TOTAL_EPOCHS        : ${EXECUTOR_TOTAL_EPOCHS:-<script default>}"
+        echo "EXAMINER_TOTAL_EPOCHS      : ${EXAMINER_TOTAL_EPOCHS:-<script default>}"
+        echo "REASONER_TOTAL_EPOCHS        : ${REASONER_TOTAL_EPOCHS:-<script default>}"
         echo ""
 
         echo "--- Resume Config ---"
@@ -861,14 +861,14 @@ save_experiment_config() {
         echo "--- Paths ---"
         echo "STORAGE_PATH                 : ${STORAGE_PATH}"
         echo "KG_PATH                      : ${KG_PATH}"
-        echo "EXECUTOR_ROOT                : ${EXECUTOR_ROOT}"
-        echo "CURRICULUM_ROOT              : ${CURRICULUM_ROOT}"
-        echo "EXECUTOR_CHECKPOINT_DIR      : ${EXECUTOR_CHECKPOINT_DIR}"
+        echo "REASONER_ROOT                : ${REASONER_ROOT}"
+        echo "EXAMINER_ROOT              : ${EXAMINER_ROOT}"
+        echo "REASONER_CHECKPOINT_DIR      : ${REASONER_CHECKPOINT_DIR}"
         echo ""
 
         echo "--- Conda Envs ---"
-        echo "CURRICULUM_CONDA_ENV         : ${CURRICULUM_CONDA_ENV}"
-        echo "EXECUTOR_CONDA_ENV           : ${EXECUTOR_CONDA_ENV}"
+        echo "EXAMINER_CONDA_ENV         : ${EXAMINER_CONDA_ENV}"
+        echo "REASONER_CONDA_ENV           : ${REASONER_CONDA_ENV}"
         echo ""
 
         echo "--- Flags ---"
@@ -893,22 +893,22 @@ save_experiment_config() {
         echo ""
         echo "--- MedZERO switches ---"
         echo "ABLATION_PRESET              : ${ABLATION_PRESET:-<none>}"
-        echo "EXECUTOR_TOOL_TYPES          : ${EXECUTOR_TOOL_TYPES}"
+        echo "REASONER_TOOL_TYPES          : ${REASONER_TOOL_TYPES}"
         echo "EVAL_TOOL_TYPES              : ${EVAL_TOOL_TYPES}"
-        echo "MED_CURRICULUM_APPEND_TRIPLETS: ${MED_CURRICULUM_APPEND_TRIPLETS}"
+        echo "MED_EXAMINER_APPEND_TRIPLETS: ${MED_EXAMINER_APPEND_TRIPLETS}"
         echo "MED_TRIPLET_ADMISSION_MODE  : ${MED_TRIPLET_ADMISSION_MODE}"
         echo "MED_TRIPLET_RANDOM_SEED     : ${MED_TRIPLET_RANDOM_SEED}"
         echo "MEDZERO_SEED                : ${MEDZERO_SEED}"
         echo "MED_NUM_OPTIONS             : ${MED_NUM_OPTIONS}"
-        echo "EXECUTOR_KG_MODE             : ${EXECUTOR_KG_MODE}"
+        echo "REASONER_KG_MODE             : ${REASONER_KG_MODE}"
         echo "ISOLATE_KG_TO_EXPERIMENT     : ${ISOLATE_KG_TO_EXPERIMENT}"
-        echo "EXEC_KG_CSV (executor train) : ${EXEC_KG_CSV}"
-        echo "EXEC_KG_EXTRA (executor train): ${EXEC_KG_EXTRA}"
+        echo "EXEC_KG_CSV (reasoner train) : ${EXEC_KG_CSV}"
+        echo "EXEC_KG_EXTRA (reasoner train): ${EXEC_KG_EXTRA}"
         echo "KG_GENERATED_DIR             : ${KG_GENERATED_DIR:-<unset during log; set per-stage>}"
-        echo "KG_CURRICULUM_TMP_DIR        : ${KG_CURRICULUM_TMP_DIR:-<n/a>}"
+        echo "KG_EXAMINER_TMP_DIR        : ${KG_EXAMINER_TMP_DIR:-<n/a>}"
         echo "KG_STABLE_EXTRA_CSV          : ${KG_STABLE_EXTRA_CSV:-<n/a>}"
         echo "KG_DATA_CURATION_EXTRA_TRIPLETS_CSV: ${KG_DATA_CURATION_EXTRA_TRIPLETS_CSV:-<n/a>}"
-        echo "MED_CURRICULUM_TRIPLET_MIN_OVERALL: ${MED_CURRICULUM_TRIPLET_MIN_OVERALL:-<unset>}"
+        echo "MED_EXAMINER_TRIPLET_MIN_OVERALL: ${MED_EXAMINER_TRIPLET_MIN_OVERALL:-<unset>}"
 
     } > "${config_file}"
 
@@ -922,52 +922,52 @@ save_experiment_config() {
 log "=========================================="
 log "MedZERO pipeline"
 log "=========================================="
-log "Base Reasoner model:        ${BASE_EXECUTOR_MODEL}"
-log "Base Examiner model:        ${BASE_CURRICULUM_MODEL}"
+log "Base Reasoner model:        ${BASE_REASONER_MODEL}"
+log "Base Examiner model:        ${BASE_EXAMINER_MODEL}"
 log "Experiment Name:            ${EXPERIMENT_NAME}"
-log "  └─ Examiner:              ${CURRICULUM_EXPERIMENT_NAME}"
-log "  └─ Reasoner (run name):   ${EXERCUTOR_EXPERIMENT_NAME}"
+log "  └─ Examiner:              ${EXAMINER_EXPERIMENT_NAME}"
+log "  └─ Reasoner (run name):   ${REASONER_EXPERIMENT_NAME}"
 log "Number of Iterations:       ${NUM_ITERATIONS}"
 log "Samples per Iteration:      ${NUM_SAMPLES_PER_ITER}"
 log "Storage Path:               ${STORAGE_PATH}"
-log "KG extra (executor / data-curation CSV): ${KG_PATH}"
+log "KG extra (reasoner / data-curation CSV): ${KG_PATH}"
 log "Reasoner KG CSV:            ${EXEC_KG_CSV}"
 log "Reasoner KG extra:          ${EXEC_KG_EXTRA}"
-log "Reasoner checkpoint root:   ${EXECUTOR_CHECKPOINT_DIR}"
-log "Examiner total_epochs:      ${CURRICULUM_TOTAL_EPOCHS:-<default>}"
-log "Reasoner total_epochs:      ${EXECUTOR_TOTAL_EPOCHS:-<default>}"
+log "Reasoner checkpoint root:   ${REASONER_CHECKPOINT_DIR}"
+log "Examiner total_epochs:      ${EXAMINER_TOTAL_EPOCHS:-<default>}"
+log "Reasoner total_epochs:      ${REASONER_TOTAL_EPOCHS:-<default>}"
 log "Resume:                     iter=${RESUME_FROM_ITER}, stage=${RESUME_STAGE}"
-log "Conda env (Examiner):       ${CURRICULUM_CONDA_ENV}"
-log "Conda env (Reasoner):       ${EXECUTOR_CONDA_ENV}"
+log "Conda env (Examiner):       ${EXAMINER_CONDA_ENV}"
+log "Conda env (Reasoner):       ${REASONER_CONDA_ENV}"
 log "GPU IDs:                    ${GPU_IDS}"
 log "Med-kg vLLM GPU IDs:        ${MED_VLLM_GPUS}"
 log "vLLM servers:               ${VLLM_SERVERS}"
 log "Only stage:                 ${ONLY_STAGE}"
 log "Ablation preset:            ${ABLATION_PRESET:-<none>}"
-log "EXEC_TOOL_TYPES:            ${EXECUTOR_TOOL_TYPES}"
+log "EXEC_TOOL_TYPES:            ${REASONER_TOOL_TYPES}"
 log "EVAL_TOOL_TYPES:            ${EVAL_TOOL_TYPES}"
-log "MED_CURRICULUM_APPEND_TRIPLETS: ${MED_CURRICULUM_APPEND_TRIPLETS}"
-log "EXECUTOR_KG_MODE:           ${EXECUTOR_KG_MODE}"
+log "MED_EXAMINER_APPEND_TRIPLETS: ${MED_EXAMINER_APPEND_TRIPLETS}"
+log "REASONER_KG_MODE:           ${REASONER_KG_MODE}"
 log "isolate_kg_to_experiment:   ${ISOLATE_KG_TO_EXPERIMENT}"
 if [[ "${ISOLATE_KG_TO_EXPERIMENT}" == "true" ]]; then
-    log "KG triplet layout: curriculum_tmp=${KG_CURRICULUM_TMP_DIR} | data_curation_executor_extra=${KG_STABLE_EXTRA_CSV}"
+    log "KG triplet layout: examiner_tmp=${KG_EXAMINER_TMP_DIR} | data_curation_reasoner_extra=${KG_STABLE_EXTRA_CSV}"
 fi
 log "=========================================="
 
 save_experiment_config "${RUN_OUTPUT_DIR}"
 
-current_executor_model="${BASE_EXECUTOR_MODEL}"
-current_curriculum_model="${BASE_CURRICULUM_MODEL}"
+current_reasoner_model="${BASE_REASONER_MODEL}"
+current_examiner_model="${BASE_EXAMINER_MODEL}"
 
-EXECUTOR_TRAIN_SCRIPT="${EXECUTOR_ROOT}/examples/train/med/executor_train.sh"
+REASONER_TRAIN_SCRIPT="${REASONER_ROOT}/examples/train/med/reasoner_train.sh"
 
-CURRICULUM_EPOCH_ARGS=""
-if [[ -n "${CURRICULUM_TOTAL_EPOCHS}" ]]; then
-    CURRICULUM_EPOCH_ARGS="--total_epochs ${CURRICULUM_TOTAL_EPOCHS}"
+EXAMINER_EPOCH_ARGS=""
+if [[ -n "${EXAMINER_TOTAL_EPOCHS}" ]]; then
+    EXAMINER_EPOCH_ARGS="--total_epochs ${EXAMINER_TOTAL_EPOCHS}"
 fi
-EXECUTOR_EPOCH_ARGS=""
-if [[ -n "${EXECUTOR_TOTAL_EPOCHS}" ]]; then
-    EXECUTOR_EPOCH_ARGS="--total_epochs ${EXECUTOR_TOTAL_EPOCHS}"
+REASONER_EPOCH_ARGS=""
+if [[ -n "${REASONER_TOTAL_EPOCHS}" ]]; then
+    REASONER_EPOCH_ARGS="--total_epochs ${REASONER_TOTAL_EPOCHS}"
 fi
 
 for ((iter=1; iter<=NUM_ITERATIONS; iter++)); do
@@ -976,28 +976,28 @@ for ((iter=1; iter<=NUM_ITERATIONS; iter++)); do
         continue
     fi
 
-    ITER_EXECUTOR_CHECKPOINT_DIR="${EXECUTOR_CHECKPOINT_ROOT}/${EXERCUTOR_EXPERIMENT_NAME}/${EXERCUTOR_EXPERIMENT_NAME}_iter${iter}"
-    PREV_EXECUTOR_CHECKPOINT_DIR="${EXECUTOR_CHECKPOINT_ROOT}/${EXERCUTOR_EXPERIMENT_NAME}/${EXERCUTOR_EXPERIMENT_NAME}_iter$((iter-1))"
+    ITER_REASONER_CHECKPOINT_DIR="${REASONER_CHECKPOINT_ROOT}/${REASONER_EXPERIMENT_NAME}/${REASONER_EXPERIMENT_NAME}_iter${iter}"
+    PREV_REASONER_CHECKPOINT_DIR="${REASONER_CHECKPOINT_ROOT}/${REASONER_EXPERIMENT_NAME}/${REASONER_EXPERIMENT_NAME}_iter$((iter-1))"
 
     if [[ $iter -eq $RESUME_FROM_ITER && $RESUME_FROM_ITER -gt 0 ]]; then
-        if [[ "${RESUME_STAGE}" == "data" || "${RESUME_STAGE}" == "executor" ]]; then
-            curriculum_iter_dir="${AGENT0_CURRICULUM_MODELS_DIR:-${STORAGE_PATH}/models}/${CURRICULUM_EXPERIMENT_NAME}_iter${iter}"
-            resolved_curriculum_hf="$(resolve_curriculum_hf_ckpt_dir "${curriculum_iter_dir}" true || true)"
-            if [[ -z "${resolved_curriculum_hf}" ]]; then
-                resolved_curriculum_hf="$(resolve_curriculum_hf_ckpt_dir "${curriculum_iter_dir}" false || true)"
+        if [[ "${RESUME_STAGE}" == "data" || "${RESUME_STAGE}" == "reasoner" ]]; then
+            examiner_iter_dir="${AGENT0_EXAMINER_MODELS_DIR:-${STORAGE_PATH}/models}/${EXAMINER_EXPERIMENT_NAME}_iter${iter}"
+            resolved_examiner_hf="$(resolve_examiner_hf_ckpt_dir "${examiner_iter_dir}" true || true)"
+            if [[ -z "${resolved_examiner_hf}" ]]; then
+                resolved_examiner_hf="$(resolve_examiner_hf_ckpt_dir "${examiner_iter_dir}" false || true)"
             fi
-            if [[ -n "${resolved_curriculum_hf}" ]]; then
-                current_curriculum_model="${resolved_curriculum_hf}"
+            if [[ -n "${resolved_examiner_hf}" ]]; then
+                current_examiner_model="${resolved_examiner_hf}"
             else
-                log_error "Resume: no valid merged HF curriculum ckpt under ${curriculum_iter_dir}"
+                log_error "Resume: no valid merged HF examiner ckpt under ${examiner_iter_dir}"
                 exit 1
             fi
         fi
-        if [[ $((iter-1)) -gt 0 && -d "$PREV_EXECUTOR_CHECKPOINT_DIR" ]]; then
-            latest_checkpoint="$(find_latest_valid_executor_ckpt "$PREV_EXECUTOR_CHECKPOINT_DIR" || true)"
+        if [[ $((iter-1)) -gt 0 && -d "$PREV_REASONER_CHECKPOINT_DIR" ]]; then
+            latest_checkpoint="$(find_latest_valid_reasoner_ckpt "$PREV_REASONER_CHECKPOINT_DIR" || true)"
             if [[ -n "$latest_checkpoint" ]]; then
-                current_executor_model="${latest_checkpoint}/actor/huggingface"
-                log "Restored executor model from previous iter: ${current_executor_model}"
+                current_reasoner_model="${latest_checkpoint}/actor/huggingface"
+                log "Restored reasoner model from previous iter: ${current_reasoner_model}"
             fi
         fi
     fi
@@ -1008,75 +1008,75 @@ for ((iter=1; iter<=NUM_ITERATIONS; iter++)); do
     log "=========================================="
 
     # ========================================================================
-    # Step 1: Curriculum Training
+    # Step 1: Examiner Training
     # ========================================================================
-    if [[ "${ONLY_STAGE}" == "all" || "${ONLY_STAGE}" == "curriculum" ]]; then
+    if [[ "${ONLY_STAGE}" == "all" || "${ONLY_STAGE}" == "examiner" ]]; then
     log "=== Iteration ${iter}: Examiner training ==="
 
-    curriculum_iter_dir="${AGENT0_CURRICULUM_MODELS_DIR:-${STORAGE_PATH}/models}/${CURRICULUM_EXPERIMENT_NAME}_iter${iter}"
+    examiner_iter_dir="${AGENT0_EXAMINER_MODELS_DIR:-${STORAGE_PATH}/models}/${EXAMINER_EXPERIMENT_NAME}_iter${iter}"
     # Prefer penultimate *valid HF weights* (not tokenizer-only FSDP side dumps).
-    curriculum_checkpoint_path="$(resolve_curriculum_hf_ckpt_dir "${curriculum_iter_dir}" true || true)"
+    examiner_checkpoint_path="$(resolve_examiner_hf_ckpt_dir "${examiner_iter_dir}" true || true)"
 
-    if [[ $iter -eq $RESUME_FROM_ITER && ( "${RESUME_STAGE}" == "data" || "${RESUME_STAGE}" == "executor" ) ]]; then
-        if is_valid_hf_ckpt_dir "${curriculum_checkpoint_path}"; then
-            log "Resuming from stage '${RESUME_STAGE}': using existing curriculum model at ${curriculum_checkpoint_path}"
-            current_curriculum_model="$curriculum_checkpoint_path"
+    if [[ $iter -eq $RESUME_FROM_ITER && ( "${RESUME_STAGE}" == "data" || "${RESUME_STAGE}" == "reasoner" ) ]]; then
+        if is_valid_hf_ckpt_dir "${examiner_checkpoint_path}"; then
+            log "Resuming from stage '${RESUME_STAGE}': using existing examiner model at ${examiner_checkpoint_path}"
+            current_examiner_model="$examiner_checkpoint_path"
         else
-            log_error "Resume requested at stage '${RESUME_STAGE}', but no valid merged HF curriculum ckpt under: ${curriculum_iter_dir}"
+            log_error "Resume requested at stage '${RESUME_STAGE}', but no valid merged HF examiner ckpt under: ${examiner_iter_dir}"
             exit 1
         fi
-    elif is_valid_hf_ckpt_dir "${curriculum_checkpoint_path}"; then
-        log "Examiner model already exists at ${curriculum_checkpoint_path}, skipping training"
-        current_curriculum_model="$curriculum_checkpoint_path"
+    elif is_valid_hf_ckpt_dir "${examiner_checkpoint_path}"; then
+        log "Examiner model already exists at ${examiner_checkpoint_path}, skipping training"
+        current_examiner_model="$examiner_checkpoint_path"
     else
         if [[ "${ISOLATE_KG_TO_EXPERIMENT}" == "true" ]]; then
-            rm -f "${KG_CURRICULUM_TMP_DIR}/generated_triplets.csv"
-            export KG_GENERATED_DIR="${KG_CURRICULUM_TMP_DIR}"
+            rm -f "${KG_EXAMINER_TMP_DIR}/generated_triplets.csv"
+            export KG_GENERATED_DIR="${KG_EXAMINER_TMP_DIR}"
             log "Examiner: reset single tmp triplet CSV for this run; KG_GENERATED_DIR=${KG_GENERATED_DIR}"
         fi
-        cd "$CURRICULUM_ROOT"
+        cd "$EXAMINER_ROOT"
 
         if [[ $iter -eq 1 ]]; then
-            log "Iteration 1: cold-start curriculum training with base models"
-            run_with_conda "${CURRICULUM_CONDA_ENV}" \
-                "bash scripts/medical/curriculum_train_dxl.sh \
+            log "Iteration 1: cold-start examiner training with base models"
+            run_with_conda "${EXAMINER_CONDA_ENV}" \
+                "bash scripts/medical/examiner_train_dxl.sh \
                     --iteration ${iter} \
-                    --experiment_name '${CURRICULUM_EXPERIMENT_NAME}' \
-                    --curriculum_model '${current_curriculum_model}' \
-                    --executor_model '${current_executor_model}' \
-                    --executor_run_name '${EXERCUTOR_EXPERIMENT_NAME}' \
-                    --executor_checkpoint_root '${EXECUTOR_CHECKPOINT_ROOT}' \
+                    --experiment_name '${EXAMINER_EXPERIMENT_NAME}' \
+                    --examiner_model '${current_examiner_model}' \
+                    --reasoner_model '${current_reasoner_model}' \
+                    --reasoner_run_name '${REASONER_EXPERIMENT_NAME}' \
+                    --reasoner_checkpoint_root '${REASONER_CHECKPOINT_ROOT}' \
                     --gpu_ids '${GPU_IDS}' \
                     --vllm_gpu_ids '${MED_VLLM_GPUS}' \
                     --vllm_servers '${VLLM_SERVERS}' \
                     --seed '${SEED}' \
-                    ${CURRICULUM_EPOCH_ARGS}"
+                    ${EXAMINER_EPOCH_ARGS}"
         else
-            log "Iteration ${iter}: continuing curriculum training (models resolved internally)"
-            run_with_conda "${CURRICULUM_CONDA_ENV}" \
-                "bash scripts/medical/curriculum_train_dxl.sh \
+            log "Iteration ${iter}: continuing examiner training (models resolved internally)"
+            run_with_conda "${EXAMINER_CONDA_ENV}" \
+                "bash scripts/medical/examiner_train_dxl.sh \
                     --iteration ${iter} \
-                    --experiment_name '${CURRICULUM_EXPERIMENT_NAME}' \
-                    --executor_run_name '${EXERCUTOR_EXPERIMENT_NAME}' \
-                    --executor_checkpoint_root '${EXECUTOR_CHECKPOINT_ROOT}' \
+                    --experiment_name '${EXAMINER_EXPERIMENT_NAME}' \
+                    --reasoner_run_name '${REASONER_EXPERIMENT_NAME}' \
+                    --reasoner_checkpoint_root '${REASONER_CHECKPOINT_ROOT}' \
                     --gpu_ids '${GPU_IDS}' \
                     --vllm_gpu_ids '${MED_VLLM_GPUS}' \
                     --vllm_servers '${VLLM_SERVERS}' \
                     --seed '${SEED}' \
-                    ${CURRICULUM_EPOCH_ARGS}"
+                    ${EXAMINER_EPOCH_ARGS}"
         fi
 
         # Re-resolve AFTER merge: FSDP often writes tokenizer-only dirs at earlier steps;
         # model_merger writes real weights under the step it merged (often latest).
-        curriculum_checkpoint_path="$(resolve_curriculum_hf_ckpt_dir "${curriculum_iter_dir}" true || true)"
-        if [[ -z "${curriculum_checkpoint_path}" ]]; then
-            curriculum_checkpoint_path="$(resolve_curriculum_hf_ckpt_dir "${curriculum_iter_dir}" false || true)"
+        examiner_checkpoint_path="$(resolve_examiner_hf_ckpt_dir "${examiner_iter_dir}" true || true)"
+        if [[ -z "${examiner_checkpoint_path}" ]]; then
+            examiner_checkpoint_path="$(resolve_examiner_hf_ckpt_dir "${examiner_iter_dir}" false || true)"
         fi
-        if is_valid_hf_ckpt_dir "${curriculum_checkpoint_path}"; then
-            log "Examiner training completed: ${curriculum_checkpoint_path}"
-            current_curriculum_model="$curriculum_checkpoint_path"
+        if is_valid_hf_ckpt_dir "${examiner_checkpoint_path}"; then
+            log "Examiner training completed: ${examiner_checkpoint_path}"
+            current_examiner_model="$examiner_checkpoint_path"
         else
-            log_error "Examiner training failed: no valid merged HF weights under ${curriculum_iter_dir}"
+            log_error "Examiner training failed: no valid merged HF weights under ${examiner_iter_dir}"
             exit 1
         fi
     fi
@@ -1087,44 +1087,44 @@ for ((iter=1; iter<=NUM_ITERATIONS; iter++)); do
     # ========================================================================
     # Step 2: Data Curation (Question Generation + Evaluation + Upload)
     # ========================================================================
-    if [[ "${ONLY_STAGE}" == "all" || "${ONLY_STAGE}" == "data" || "${ONLY_STAGE}" == "executor" ]]; then
+    if [[ "${ONLY_STAGE}" == "all" || "${ONLY_STAGE}" == "data" || "${ONLY_STAGE}" == "reasoner" ]]; then
     log "=== Iteration ${iter}: Data Curation ==="
 
     if [[ "${ISOLATE_KG_TO_EXPERIMENT}" == "true" ]]; then
         export KG_GENERATED_DIR="$(dirname "${KG_STABLE_EXTRA_CSV}")"
         export KG_DATA_CURATION_EXTRA_TRIPLETS_CSV="${KG_STABLE_EXTRA_CSV}"
         ensure_data_curation_triplets_csv_placeholder
-        log "Data curation: executor KG extra = data-gen triplets ONLY -> ${KG_STABLE_EXTRA_CSV} (KG_DATA_CURATION_EXTRA_TRIPLETS_CSV)"
-        log "Data curation: curriculum RL triplets stay under ${KG_CURRICULUM_TMP_DIR}/ (not merged here)"
+        log "Data curation: reasoner KG extra = data-gen triplets ONLY -> ${KG_STABLE_EXTRA_CSV} (KG_DATA_CURATION_EXTRA_TRIPLETS_CSV)"
+        log "Data curation: examiner RL triplets stay under ${KG_EXAMINER_TMP_DIR}/ (not merged here)"
     fi
 
-    iter_experiment_name="${EXERCUTOR_EXPERIMENT_NAME}_iter${iter}"
+    iter_experiment_name="${REASONER_EXPERIMENT_NAME}_iter${iter}"
     iter_train_parquet="${STORAGE_PATH}/generated_question/${iter_experiment_name}/train.parquet"
 
-    cd "$CURRICULUM_ROOT"
+    cd "$EXAMINER_ROOT"
 
-    if [[ $iter -eq $RESUME_FROM_ITER && "${RESUME_STAGE}" == "executor" ]]; then
+    if [[ $iter -eq $RESUME_FROM_ITER && "${RESUME_STAGE}" == "reasoner" ]]; then
         if [[ -f "${iter_train_parquet}" ]]; then
-            log "Resuming from stage 'executor': reusing existing train data: ${iter_train_parquet}"
+            log "Resuming from stage 'reasoner': reusing existing train data: ${iter_train_parquet}"
             train_data_path="${iter_train_parquet}"
         else
-            log_error "Resume requested at stage 'executor', but train.parquet not found: ${iter_train_parquet}"
+            log_error "Resume requested at stage 'reasoner', but train.parquet not found: ${iter_train_parquet}"
             exit 1
         fi
     else
         log "Generating ${NUM_SAMPLES_PER_ITER} questions..."
         export VLLM_DISABLE_COMPILE_CACHE=1
         # ↓↓↓ 新增：传入 GPU_IDS 作为第4个参数
-        run_with_conda "${CURRICULUM_CONDA_ENV}" \
-            "bash question_generate/question_generate_med.bash '${current_curriculum_model}' '${NUM_SAMPLES_PER_ITER}' '${iter_experiment_name}' '${GPU_IDS}'"
+        run_with_conda "${EXAMINER_CONDA_ENV}" \
+            "bash question_generate/question_generate_med.bash '${current_examiner_model}' '${NUM_SAMPLES_PER_ITER}' '${iter_experiment_name}' '${GPU_IDS}'"
 
         log "Evaluating generated questions..."
         # ↓↓↓ 新增：传入 GPU_IDS 作为第3个参数
-        run_with_conda "${CURRICULUM_CONDA_ENV}" \
-            "bash question_evaluate/evaluate_med.sh '${current_executor_model}' '${iter_experiment_name}' '${GPU_IDS}'"
+        run_with_conda "${EXAMINER_CONDA_ENV}" \
+            "bash question_evaluate/evaluate_med.sh '${current_reasoner_model}' '${iter_experiment_name}' '${GPU_IDS}'"
 
         log "Uploading and filtering data..."
-        train_data_path=$(run_with_conda "${CURRICULUM_CONDA_ENV}" \
+        train_data_path=$(run_with_conda "${EXAMINER_CONDA_ENV}" \
             "python question_evaluate/upload_med.py --max_score 0.8 --min_score 0.3 --experiment_name '${iter_experiment_name}'" | tail -1)
     fi
 
@@ -1139,105 +1139,105 @@ for ((iter=1; iter<=NUM_ITERATIONS; iter++)); do
     fi
 
     # ========================================================================
-    # Step 3: Executor Training
+    # Step 3: Reasoner Training
     # ========================================================================
-    if [[ "${ONLY_STAGE}" == "all" || "${ONLY_STAGE}" == "executor" ]]; then
-    log "=== Iteration ${iter}: Executor Training ==="
+    if [[ "${ONLY_STAGE}" == "all" || "${ONLY_STAGE}" == "reasoner" ]]; then
+    log "=== Iteration ${iter}: Reasoner Training ==="
 
     if [[ "${ISOLATE_KG_TO_EXPERIMENT}" == "true" ]]; then
         export KG_GENERATED_DIR="$(dirname "${KG_STABLE_EXTRA_CSV}")"
         export KG_DATA_CURATION_EXTRA_TRIPLETS_CSV="${KG_STABLE_EXTRA_CSV}"
-        log "Executor: KG_EXTRA = ${KG_STABLE_EXTRA_CSV} (data-curation triplets only; curriculum_tmp not used)"
+        log "Reasoner: KG_EXTRA = ${KG_STABLE_EXTRA_CSV} (data-curation triplets only; examiner_tmp not used)"
     fi
 
-    if [[ ! -f "$EXECUTOR_TRAIN_SCRIPT" ]]; then
-        log_error "Reasoner training script not found: ${EXECUTOR_TRAIN_SCRIPT}"
+    if [[ ! -f "$REASONER_TRAIN_SCRIPT" ]]; then
+        log_error "Reasoner training script not found: ${REASONER_TRAIN_SCRIPT}"
         exit 1
     fi
 
-    if [[ "${EXECUTOR_MULTINODE:-0}" != "1" ]]; then
-        export MY_HOST_IP="${EXECUTOR_DIST_MASTER_ADDR:-127.0.0.1}"
+    if [[ "${REASONER_MULTINODE:-0}" != "1" ]]; then
+        export MY_HOST_IP="${REASONER_DIST_MASTER_ADDR:-127.0.0.1}"
         export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
     fi
-    export MED_EXECUTOR_VAL_STRICT_REPO="${MED_EXECUTOR_VAL_STRICT_REPO:-1}"
+    export MED_REASONER_VAL_STRICT_REPO="${MED_REASONER_VAL_STRICT_REPO:-1}"
 
-    cd "$EXECUTOR_ROOT"
+    cd "$REASONER_ROOT"
 
-    existing_executor_ckpt="$(find_latest_valid_executor_ckpt "${ITER_EXECUTOR_CHECKPOINT_DIR}" || true)"
-    executor_ckpt_step=0
-    if [[ -f "${ITER_EXECUTOR_CHECKPOINT_DIR}/latest_checkpointed_iteration.txt" ]]; then
-        executor_ckpt_step="$(tr -cd '0-9' < "${ITER_EXECUTOR_CHECKPOINT_DIR}/latest_checkpointed_iteration.txt" || true)"
-        executor_ckpt_step="${executor_ckpt_step:-0}"
+    existing_reasoner_ckpt="$(find_latest_valid_reasoner_ckpt "${ITER_REASONER_CHECKPOINT_DIR}" || true)"
+    reasoner_ckpt_step=0
+    if [[ -f "${ITER_REASONER_CHECKPOINT_DIR}/latest_checkpointed_iteration.txt" ]]; then
+        reasoner_ckpt_step="$(tr -cd '0-9' < "${ITER_REASONER_CHECKPOINT_DIR}/latest_checkpointed_iteration.txt" || true)"
+        reasoner_ckpt_step="${reasoner_ckpt_step:-0}"
     fi
     # Mid-run HF must NOT skip training; resume_mode=auto continues.
-    # With 3-epoch runs (~27-30 steps), default done threshold is 25 (override via MED_EXECUTOR_MIN_DONE_STEPS).
-    min_done_steps="${MED_EXECUTOR_MIN_DONE_STEPS:-25}"
-    skip_executor_train=0
-    if [[ -n "${existing_executor_ckpt}" ]]; then
-        if [[ "${executor_ckpt_step}" -gt 0 && "${executor_ckpt_step}" -lt "${min_done_steps}" ]]; then
-            log "Executor ckpt exists but incomplete (step=${executor_ckpt_step} < ${min_done_steps}); continue training (auto-resume)."
-        elif [[ $iter -eq $RESUME_FROM_ITER && $RESUME_FROM_ITER -gt 0 && "${RESUME_STAGE}" == "executor" && "${executor_ckpt_step}" -lt "${min_done_steps}" ]]; then
-            log "Executor ckpt exists (step=${executor_ckpt_step}) but resume_stage=executor; continue training (auto-resume)."
+    # With 3-epoch runs (~27-30 steps), default done threshold is 25 (override via MED_REASONER_MIN_DONE_STEPS).
+    min_done_steps="${MED_REASONER_MIN_DONE_STEPS:-25}"
+    skip_reasoner_train=0
+    if [[ -n "${existing_reasoner_ckpt}" ]]; then
+        if [[ "${reasoner_ckpt_step}" -gt 0 && "${reasoner_ckpt_step}" -lt "${min_done_steps}" ]]; then
+            log "Reasoner ckpt exists but incomplete (step=${reasoner_ckpt_step} < ${min_done_steps}); continue training (auto-resume)."
+        elif [[ $iter -eq $RESUME_FROM_ITER && $RESUME_FROM_ITER -gt 0 && "${RESUME_STAGE}" == "reasoner" && "${reasoner_ckpt_step}" -lt "${min_done_steps}" ]]; then
+            log "Reasoner ckpt exists (step=${reasoner_ckpt_step}) but resume_stage=reasoner; continue training (auto-resume)."
         else
-            skip_executor_train=1
-            current_executor_model="${existing_executor_ckpt}/actor/huggingface"
-            log "Executor checkpoint already exists for iter${iter} (step=${executor_ckpt_step}), skipping training."
-            log "  Using: ${current_executor_model}"
+            skip_reasoner_train=1
+            current_reasoner_model="${existing_reasoner_ckpt}/actor/huggingface"
+            log "Reasoner checkpoint already exists for iter${iter} (step=${reasoner_ckpt_step}), skipping training."
+            log "  Using: ${current_reasoner_model}"
         fi
     fi
 
-    if [[ "${skip_executor_train}" -eq 0 ]]; then
+    if [[ "${skip_reasoner_train}" -eq 0 ]]; then
         if [[ $iter -eq 1 ]]; then
-            log "Iteration 1: executor training with base model ${BASE_EXECUTOR_MODEL}"
+            log "Iteration 1: reasoner training with base model ${BASE_REASONER_MODEL}"
             # ↓↓↓ 新增：传入 --gpu_ids
-            run_with_conda "${EXECUTOR_CONDA_ENV}" \
-                "bash '${EXECUTOR_TRAIN_SCRIPT}' \
+            run_with_conda "${REASONER_CONDA_ENV}" \
+                "bash '${REASONER_TRAIN_SCRIPT}' \
                     --iteration ${iter} \
-                    --model_name '${BASE_EXECUTOR_MODEL}' \
-                    --base_run_name '${EXERCUTOR_EXPERIMENT_NAME}' \
+                    --model_name '${BASE_REASONER_MODEL}' \
+                    --base_run_name '${REASONER_EXPERIMENT_NAME}' \
                     --train_data '${train_data_path}' \
                     --kg_csv_path '${EXEC_KG_CSV}' \
                     --kg_extra_csv_path '${EXEC_KG_EXTRA}' \
-                    --checkpoint_root '${EXECUTOR_CHECKPOINT_ROOT}' \
-                    --checkpoint_name '${EXERCUTOR_EXPERIMENT_NAME}' \
+                    --checkpoint_root '${REASONER_CHECKPOINT_ROOT}' \
+                    --checkpoint_name '${REASONER_EXPERIMENT_NAME}' \
                     --gpu_ids '${GPU_IDS}' \
                     --seed '${SEED}' \
-                    ${EXECUTOR_EPOCH_ARGS}"
+                    ${REASONER_EPOCH_ARGS}"
         else
-            log "Iteration ${iter}: executor training (model resolved internally)"
+            log "Iteration ${iter}: reasoner training (model resolved internally)"
             # ↓↓↓ 新增：传入 --gpu_ids
-            run_with_conda "${EXECUTOR_CONDA_ENV}" \
-                "bash '${EXECUTOR_TRAIN_SCRIPT}' \
+            run_with_conda "${REASONER_CONDA_ENV}" \
+                "bash '${REASONER_TRAIN_SCRIPT}' \
                     --iteration ${iter} \
-                    --base_run_name '${EXERCUTOR_EXPERIMENT_NAME}' \
+                    --base_run_name '${REASONER_EXPERIMENT_NAME}' \
                     --train_data '${train_data_path}' \
-                    --checkpoint_root '${EXECUTOR_CHECKPOINT_ROOT}' \
+                    --checkpoint_root '${REASONER_CHECKPOINT_ROOT}' \
                     --kg_csv_path '${EXEC_KG_CSV}' \
                     --kg_extra_csv_path '${EXEC_KG_EXTRA}' \
-                    --checkpoint_name '${EXERCUTOR_EXPERIMENT_NAME}' \
+                    --checkpoint_name '${REASONER_EXPERIMENT_NAME}' \
                     --gpu_ids '${GPU_IDS}' \
                     --seed '${SEED}' \
-                    ${EXECUTOR_EPOCH_ARGS}"
+                    ${REASONER_EPOCH_ARGS}"
         fi
 
-        if [[ -d "${ITER_EXECUTOR_CHECKPOINT_DIR}" ]]; then
-            latest_checkpoint="$(wait_for_valid_executor_ckpt "${ITER_EXECUTOR_CHECKPOINT_DIR}" 900 10 || true)"
+        if [[ -d "${ITER_REASONER_CHECKPOINT_DIR}" ]]; then
+            latest_checkpoint="$(wait_for_valid_reasoner_ckpt "${ITER_REASONER_CHECKPOINT_DIR}" 900 10 || true)"
             if [[ -n "${latest_checkpoint}" ]]; then
-                current_executor_model="${latest_checkpoint}/actor/huggingface"
-                log "✓ Executor training completed (valid ckpt): ${current_executor_model}"
+                current_reasoner_model="${latest_checkpoint}/actor/huggingface"
+                log "✓ Reasoner training completed (valid ckpt): ${current_reasoner_model}"
             else
-                log_error "✗ No valid HF checkpoint found under ${ITER_EXECUTOR_CHECKPOINT_DIR}"
-                find "${ITER_EXECUTOR_CHECKPOINT_DIR}" -maxdepth 2 -type d -name "global_step_*" 2>/dev/null \
+                log_error "✗ No valid HF checkpoint found under ${ITER_REASONER_CHECKPOINT_DIR}"
+                find "${ITER_REASONER_CHECKPOINT_DIR}" -maxdepth 2 -type d -name "global_step_*" 2>/dev/null \
                     | sort -V | tail -n 20 || true
                 exit 1
             fi
         else
-            log_error "✗ Executor checkpoint directory not found: ${ITER_EXECUTOR_CHECKPOINT_DIR}"
+            log_error "✗ Reasoner checkpoint directory not found: ${ITER_REASONER_CHECKPOINT_DIR}"
             exit 1
         fi
     fi
     else
-        log "=== Iteration ${iter}: Skip Executor Training (only_stage=${ONLY_STAGE}) ==="
+        log "=== Iteration ${iter}: Skip Reasoner Training (only_stage=${ONLY_STAGE}) ==="
     fi
 
     log "✓ Iteration ${iter} completed"
@@ -1252,13 +1252,13 @@ if ! ${SKIP_EVALUATION}; then
     log "Final Evaluation"
     log "=========================================="
 
-    cd "$EXECUTOR_ROOT"
+    cd "$REASONER_ROOT"
 
-    eval_script="${EXECUTOR_ROOT}/examples/test/med_test_with_tools.sh"
+    eval_script="${REASONER_ROOT}/examples/test/med_test_with_tools.sh"
     if [[ -f "$eval_script" ]]; then
-        run_with_conda "${EXECUTOR_CONDA_ENV}" \
+        run_with_conda "${REASONER_CONDA_ENV}" \
             "export KG_CSV_PATH='${EXEC_KG_CSV}'; export KG_EXTRA_CSV_PATH='${EXEC_KG_EXTRA}'; export EVAL_TOOL_TYPES='${EVAL_TOOL_TYPES}'; bash '${eval_script}' \
-                --model_dir '${current_executor_model}' \
+                --model_dir '${current_reasoner_model}' \
                 --experiment_name '${EXPERIMENT_NAME}' \
                 --gpu_ids '${GPU_IDS}'"
 

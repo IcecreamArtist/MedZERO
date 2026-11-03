@@ -5,7 +5,7 @@
 # =============================================================================
 #
 # 离线构建主索引（训练前执行一次，依赖 faiss-cpu + sentence-transformers）:
-#   cd executor_train && python scripts/build_kg_faiss_index.py \
+#   cd reasoner_train && python scripts/build_kg_faiss_index.py \
 #     --output-dir "${AGENT0_ROOT}/storage/kg_faiss/med" \
 #     --kg-csv "${KG_CSV_PATH:-...}" [--kg-extra-csv ...]
 #
