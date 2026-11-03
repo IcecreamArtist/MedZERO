@@ -1,0 +1,107 @@
+# verl_tool/trainer/config/test_only.yaml
+defaults:
+  - _self_
+
+# Model paths
+model_path: ???
+checkpoint_path: ???
+
+# Base model configuration
+base_model:
+  path: ???
+  trust_remote_code: false
+  use_shm: false
+
+# Data configuration
+data:
+  test_files: ???
+  test_batch_size: 512
+  max_prompt_length: 1024
+  max_response_length: 4096
+  truncation: 'right'
+  trust_remote_code: false
+  shuffle: false
+  reward_fn_key: data_source
+  prompt_key: problem
+  response_key: answer
+
+# Rollout configuration (从训练配置复制)
+rollout:
+  name: vllm
+  tensor_model_parallel_size: 1
+  gpu_memory_utilization: 0.7
+  temperature: 1.0
+  top_p: 1.0
+  top_k: -1
+  n: 16
+  do_sample: true
+  enforce_eager: false
+  free_cache_engine: true
+  max_num_seqs: 512
+
+# Agent configuration (从训练配置复制)
+agent:
+  enable_agent: true
+  tool_server_url: ???
+  max_prompt_length: 1024
+  max_response_length: 4096
+  max_start_length: 1024
+  max_obs_length: 512
+  max_turns: 4
+  additional_eos_token_ids: [151645]
+  mask_observations: true
+  action_stop_tokens: ???
+  max_action_length: 2048
+
+# Reward model configuration
+reward_model:
+  reward_manager: torl
+  launch_reward_fn_async: false  # 测试时设为 false
+  enable: false
+  reward_kwargs: {}
+
+# Trainer configuration
+trainer:
+  logger: ['console', 'wandb']
+  project_name: torl_test
+  experiment_name: test_only
+  n_gpus_per_node: 2
+  nnodes: 1
+  device: cuda
+
+# Resource pool configuration
+resource_pool_manager:
+  resource_pool_spec:
+    - pool_name: global_pool
+      size: 2
+  
+  role_mapping:
+    ActorRollout: global_pool
+
+# ✅ 添加 actor_rollout_ref 配置（从训练配置复制）
+actor_rollout_ref:
+  actor:
+    strategy: fsdp
+  rollout:
+    name: ${rollout.name}
+    temperature: ${rollout.temperature}
+    top_p: ${rollout.top_p}
+    top_k: ${rollout.top_k}
+    n: ${rollout.n}
+    do_sample: ${rollout.do_sample}
+    tensor_model_parallel_size: ${rollout.tensor_model_parallel_size}
+    gpu_memory_utilization: ${rollout.gpu_memory_utilization}
+  agent:
+    enable_agent: ${agent.enable_agent}
+    max_turns: ${agent.max_turns}
+    max_prompt_length: ${agent.max_prompt_length}
+    max_response_length: ${agent.max_response_length}
+    max_obs_length: ${agent.max_obs_length}
+  model:
+    path: ${model_path}
+    trust_remote_code: ${base_model.trust_remote_code}
+  hybrid_engine: true
+
+# Ray initialization
+ray_init:
+  num_cpus: null
