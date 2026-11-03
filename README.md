@@ -109,12 +109,12 @@ Benchmarks used by these scripts: MedBullets op4, MedBullets op5, MedXpertQA, MM
 The self-evolution loop and the RL trainers come from Agent0, VeRL, and VeRL-Tool. Those components remain under their own licenses (`reasoner_train/LICENSE` and the license files under `reasoner_train/verl/`).
 
 ```bibtex
-@article{xia2025agent0,
-  title={Agent0: Unleashing Self-Evolving Agents from Zero Data via Tool-Integrated Reasoning},
-  author={Xia, Peng and Zeng, Kaide and Liu, Jiaqi and Qin, Can and Wu, Fang and Zhou, Yiyang and Xiong, Caiming and Yao, Huaxiu},
-  journal={arXiv preprint arXiv:2511.16043},
-  year={2025}
+@article{dang2026medzero,
+  title={MedZERO: Self-Evolving Agents for Open-Ended Medical Reasoning Through Controlled Knowledge Accumulation},
+  author={Dang, Xilin and Ruan, Weilin and Yang, Xue and Wang, Jinghao and Hu, Xiaowei and Li, Jinpeng and Heng, Pheng-Ann},
+  journal={arXiv preprint arXiv:2610.08327},
+  year={2026}
 }
 ```
 
-If you use MedZERO, please also cite the MedZERO paper.
+If you use MedZERO, please also cite the MedZERO paper, thank you!😄
